@@ -38,6 +38,7 @@ function SonosMultiroomPlatform(log, config, api) {
     // Initializes the configuration
     platform.config.zones = platform.config.zones || [];
     platform.config.discoveryTimeout = platform.config.discoveryTimeout || 5000;
+    platform.config.rediscoveryInterval = platform.config.rediscoveryInterval === 0 ? 0 : (platform.config.rediscoveryInterval || 60000);
     platform.config.isApiEnabled = platform.config.isApiEnabled || false;
     platform.config.apiPort = platform.config.apiPort || 40809;
     platform.config.apiToken = platform.config.apiToken || null;
@@ -58,115 +59,188 @@ function SonosMultiroomPlatform(log, config, api) {
 
         // Registers the shutdown event
         platform.api.on('shutdown', function () {
+            platform.isShuttingDown = true;
+            clearTimeout(platform.rediscoveryTimeout);
             Listener.stopListener().then(function() {}, function() {});
         });
         
-        // Discovers the Sonos devices
-        const discovery = DeviceDiscovery({ timeout: platform.config.discoveryTimeout });
-        discovery.on('DeviceAvailable', function (sonos) {
-            platform.log('Device discovered: ' + sonos.host);
-            platform.devices.push({
-                sonos: sonos
-            });
-        })
-        discovery.once('timeout', function () {
-            platform.log('Discovery completed, ' + platform.devices.length + ' device(s) found.');
-
-            // Checks if any devices have been found
-            if (!platform.devices.length) {
-                return;
-            }
-
-            // Gets the device information
-            let promises = [];
-            for (let i = 0; i < platform.devices.length; i++) {
-                const device = platform.devices[i];
-
-                // Gets the zone attributes of the device
-                promises.push(device.sonos.getZoneAttrs().then(function(zoneAttrs) {
-                    device.zoneName = zoneAttrs.CurrentZoneName;
-                }, function() {
-                    platform.log('Error while getting zone attributes of ' + device.sonos.host + '.');
-                }));
-
-                // Gets the zone group attributes of the zone
-                promises.push(device.sonos.zoneGroupTopologyService().GetZoneGroupAttributes().then(function(zoneGroupAttrs) {
-                    device.isZoneMaster = zoneGroupAttrs.CurrentZoneGroupID !== '';
-                }, function() {
-                    platform.log('Error while getting zone group attributes of ' + device.sonos.host + '.');
-                }));
-
-                // Gets the device description
-                promises.push(device.sonos.deviceDescription().then(function(deviceDescription) {
-                    device.manufacturer = deviceDescription.manufacturer;
-                    device.modelNumber = deviceDescription.modelNumber;
-                    device.modelName = deviceDescription.modelName;
-                    device.serialNumber = deviceDescription.serialNum;
-                    device.softwareVersion = deviceDescription.softwareVersion;
-                    device.hardwareVersion = deviceDescription.hardwareVersion;
-
-                    // Gets the possible inputs
-                    for (let j = 0; j < deviceDescription.serviceList.service.length; j++) {
-                        const service = deviceDescription.serviceList.service[j];
-                        if (service.serviceId.split(':')[3] === 'AudioIn') {
-                            device.audioIn = true;
-                        }
-                        if (service.serviceId.split(':')[3] === 'HTControl') {
-                            device.htControl = true;
-                        }
-                    }
-                }, function() {
-                    platform.log('Error while getting device description of ' + device.sonos.host + '.');
-                }));
-            }
-
-            // Creates the zone objects
-            Promise.all(promises).then(function() {
-                const zoneMasterDevices = platform.devices.filter(function(d) { return d.isZoneMaster; });
-                for (let i = 0; i < zoneMasterDevices.length; i++) {
-                    const zoneMasterDevice = zoneMasterDevices[i];
-
-                    // Gets the corresponding zone configuration
-                    const config = platform.config.zones.find(function(z) { return z.name === zoneMasterDevice.zoneName; });
-                    if (!config) {
-                        platform.log('No configuration provided for zone with name ' + zoneMasterDevice.zoneName + '.');
-                        continue;
-                    }
-
-                    // Creates the zone instance and adds it to the list of all zones
-                    platform.log('Create zone with name ' + zoneMasterDevice.zoneName + '.');
-                    platform.zones.push(new SonosZone(platform, zoneMasterDevice, config));
-                }
-
-                // Removes the accessories that are not bound to a zone
-                let unusedAccessories = [];
-                let undiscoveredAccessories = platform.accessories.filter(function(a) { return !platform.zones.some(function(z) { return z.name === a.context.name; }); });
-                for (let i = 0; i < undiscoveredAccessories.length; i++) {
-                    const undiscoveredAccessory = undiscoveredAccessories[i];
-
-                    // In case the discovery hasn't found the Sonos device, its corresponding accessories are not removed if they are present in the configuration
-                    const config = platform.config.zones.find(function(z) { return z.name === undiscoveredAccessory.context.name; });
-                    if (!config) {
-                        platform.log('Removing accessory with name ' + undiscoveredAccessory.context.name + ' and kind ' + undiscoveredAccessory.context.kind + '.');
-                        unusedAccessories.push(undiscoveredAccessory);
-                    } else {
-                        platform.log('No device discovered for accessory with name ' + undiscoveredAccessory.context.name + ' and kind ' + undiscoveredAccessory.context.kind + '. Try increasing the discovery timeout.');
-                    }
-
-                    platform.accessories.splice(platform.accessories.indexOf(undiscoveredAccessory), 1);
-                }
-                platform.api.unregisterPlatformAccessories(platform.pluginName, platform.platformName, unusedAccessories);
-                platform.log('Initialization completed.');
-            }, function() {
-                platform.log('Error while initializing plugin.');
-            });
-        });
+        // Discovers the Sonos devices (and keeps looking for configured zones that were not found)
+        platform.discover(true);
 
         // Starts the API if requested
         if (platform.config.isApiEnabled) {
             platform.sonosApi = new SonosApi(platform);
         }
     });
+}
+
+/**
+ * Discovers the Sonos devices and creates the zones of all configured zone names that have not been created yet.
+ * Zones are created only once. If a configured zone is not found (e.g. the device did not answer the discovery
+ * in time because it was booting), the discovery is repeated until it is found.
+ * @param isInitialDiscovery Determines whether this is the discovery on startup, which also cleans up unused accessories.
+ */
+SonosMultiroomPlatform.prototype.discover = function (isInitialDiscovery) {
+    const platform = this;
+    const newDevices = [];
+
+    // Discovers the Sonos devices
+    platform.isDiscovering = true;
+    const discovery = DeviceDiscovery({ timeout: platform.config.discoveryTimeout });
+    discovery.on('DeviceAvailable', function (sonos) {
+        if (platform.devices.some(function(d) { return d.sonos.host === sonos.host; }) || newDevices.some(function(d) { return d.sonos.host === sonos.host; })) {
+            return;
+        }
+        platform.log('Device discovered: ' + sonos.host);
+        newDevices.push({
+            sonos: sonos
+        });
+    });
+    discovery.once('timeout', function () {
+        if (isInitialDiscovery) {
+            platform.log('Discovery completed, ' + newDevices.length + ' device(s) found.');
+        } else if (newDevices.length) {
+            platform.log('Rediscovery completed, ' + newDevices.length + ' new device(s) found.');
+        }
+
+        // Gets the device information
+        let promises = [];
+        for (let i = 0; i < newDevices.length; i++) {
+            const device = newDevices[i];
+
+            // Gets the zone attributes of the device
+            promises.push(device.sonos.getZoneAttrs().then(function(zoneAttrs) {
+                device.zoneName = zoneAttrs.CurrentZoneName;
+            }, function() {
+                platform.log('Error while getting zone attributes of ' + device.sonos.host + '.');
+            }));
+
+            // Gets the zone group attributes of the zone
+            promises.push(device.sonos.zoneGroupTopologyService().GetZoneGroupAttributes().then(function(zoneGroupAttrs) {
+                device.isZoneMaster = zoneGroupAttrs.CurrentZoneGroupID !== '';
+            }, function() {
+                platform.log('Error while getting zone group attributes of ' + device.sonos.host + '.');
+            }));
+
+            // Gets the device description
+            promises.push(device.sonos.deviceDescription().then(function(deviceDescription) {
+                device.manufacturer = deviceDescription.manufacturer;
+                device.modelNumber = deviceDescription.modelNumber;
+                device.modelName = deviceDescription.modelName;
+                device.serialNumber = deviceDescription.serialNum;
+                device.softwareVersion = deviceDescription.softwareVersion;
+                device.hardwareVersion = deviceDescription.hardwareVersion;
+
+                // Gets the possible inputs
+                for (let j = 0; j < deviceDescription.serviceList.service.length; j++) {
+                    const service = deviceDescription.serviceList.service[j];
+                    if (service.serviceId.split(':')[3] === 'AudioIn') {
+                        device.audioIn = true;
+                    }
+                    if (service.serviceId.split(':')[3] === 'HTControl') {
+                        device.htControl = true;
+                    }
+                }
+            }, function() {
+                platform.log('Error while getting device description of ' + device.sonos.host + '.');
+            }));
+        }
+
+        // Creates the zone objects
+        Promise.all(promises).then(function() {
+
+            // Adds the new devices to the list of all devices
+            for (let i = 0; i < newDevices.length; i++) {
+                platform.devices.push(newDevices[i]);
+            }
+
+            const zoneMasterDevices = platform.devices.filter(function(d) { return d.isZoneMaster; });
+            for (let i = 0; i < zoneMasterDevices.length; i++) {
+                const zoneMasterDevice = zoneMasterDevices[i];
+
+                // Skips zones that have already been created
+                if (platform.zones.some(function(z) { return z.name === zoneMasterDevice.zoneName; })) {
+                    continue;
+                }
+
+                // Gets the corresponding zone configuration
+                const config = platform.config.zones.find(function(z) { return z.name === zoneMasterDevice.zoneName; });
+                if (!config) {
+                    if (isInitialDiscovery) {
+                        platform.log('No configuration provided for zone with name ' + zoneMasterDevice.zoneName + '.');
+                    }
+                    continue;
+                }
+
+                // Creates the zone instance and adds it to the list of all zones
+                platform.log('Create zone with name ' + zoneMasterDevice.zoneName + '.');
+                platform.zones.push(new SonosZone(platform, zoneMasterDevice, config));
+            }
+
+            // Removes the accessories that are not bound to a zone
+            if (isInitialDiscovery) {
+                let unusedAccessories = [];
+                let undiscoveredAccessories = platform.accessories.filter(function(a) { return !platform.zones.some(function(z) { return z.name === a.context.name; }); });
+                for (let i = 0; i < undiscoveredAccessories.length; i++) {
+                    const undiscoveredAccessory = undiscoveredAccessories[i];
+
+                    // In case the discovery hasn't found the Sonos device, its corresponding accessories are not removed if they are present in the configuration
+                    // They stay in the list of accessories, so that they are used for the zone once it is discovered
+                    const config = platform.config.zones.find(function(z) { return z.name === undiscoveredAccessory.context.name; });
+                    if (!config) {
+                        platform.log('Removing accessory with name ' + undiscoveredAccessory.context.name + ' and kind ' + undiscoveredAccessory.context.kind + '.');
+                        unusedAccessories.push(undiscoveredAccessory);
+                        platform.accessories.splice(platform.accessories.indexOf(undiscoveredAccessory), 1);
+                    } else {
+                        platform.log('No device discovered for accessory with name ' + undiscoveredAccessory.context.name + ' and kind ' + undiscoveredAccessory.context.kind + '.');
+                    }
+                }
+                platform.api.unregisterPlatformAccessories(platform.pluginName, platform.platformName, unusedAccessories);
+                platform.log('Initialization completed.');
+            }
+
+            // Repeats the discovery if configured zones are still missing
+            platform.isDiscovering = false;
+            platform.scheduleRediscovery();
+        }, function() {
+            platform.isDiscovering = false;
+            platform.log('Error while initializing plugin.');
+            platform.scheduleRediscovery();
+        });
+    });
+}
+
+/**
+ * Schedules a new discovery if any configured zone has not been found yet.
+ */
+SonosMultiroomPlatform.prototype.scheduleRediscovery = function () {
+    const platform = this;
+
+    // Checks whether rediscovery is enabled and not already scheduled or running
+    if (!platform.config.rediscoveryInterval || platform.rediscoveryTimeout || platform.isDiscovering || platform.isShuttingDown) {
+        return;
+    }
+
+    // Gets the configured zones that have not been found
+    const missingZoneNames = platform.config.zones.map(function(z) { return z.name; }).filter(function(name) { return name && !platform.zones.some(function(z) { return z.name === name; }); });
+    if (!missingZoneNames.length) {
+        if (platform.loggedMissingZoneNames) {
+            platform.log('All configured zones have been found.');
+            platform.loggedMissingZoneNames = null;
+        }
+        return;
+    }
+
+    // Logs the missing zones only when they change, so that the log is not flooded
+    if (platform.loggedMissingZoneNames !== missingZoneNames.join(', ')) {
+        platform.loggedMissingZoneNames = missingZoneNames.join(', ');
+        platform.log('Zone(s) not found yet: ' + platform.loggedMissingZoneNames + '. Searching again every ' + Math.round(platform.config.rediscoveryInterval / 1000) + ' seconds.');
+    }
+
+    platform.rediscoveryTimeout = setTimeout(function() {
+        platform.rediscoveryTimeout = null;
+        platform.discover(false);
+    }, platform.config.rediscoveryInterval);
 }
 
 /**

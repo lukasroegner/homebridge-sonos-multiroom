@@ -46,6 +46,12 @@
               "title": "Discovery Timeout",
               "placeholder": "5000"
           },
+          "rediscoveryInterval": {
+              "type": "integer",
+              "title": "Rediscovery Interval",
+              "placeholder": "60000",
+              "description": "If a configured zone is not found on startup, search again in this interval (in milliseconds) until it is found. 0 disables it."
+          },
           "isApiEnabled": {
               "type": "boolean",
               "title": "Enable API"

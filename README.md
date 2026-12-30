@@ -83,7 +83,7 @@ npm install homebridge-sonos-multiroom -g
 
 **discoveryTimeout** (optional): Time span in milliseconds for which the plugin searches for Sonos devices. Defaults to `5000`.
 
-**rediscoveryInterval** (optional): If a configured zone is not found on startup (e.g. because the Sonos device was still booting), the plugin searches again in this interval (in milliseconds) until all configured zones are found. Set to `0` to disable. Defaults to `60000`.
+**rediscoveryInterval** (optional): If a configured zone is missing or its device information is incomplete, the plugin waits this many milliseconds after each scan before searching again. Retries stop once all configured zones are found. Set to `0` to disable retries. When enabled, use an integer from `10000` (10 seconds) to `3600000` (1 hour). Missing or invalid values default to `60000` (one minute).
 
 **zones**: An array of all zone (e.g. rooms) that you want the plugin to expose to HomeKit.
 

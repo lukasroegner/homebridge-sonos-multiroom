@@ -49,8 +49,10 @@
           "rediscoveryInterval": {
               "type": "integer",
               "title": "Rediscovery Interval",
+              "minimum": 0,
+              "maximum": 3600000,
               "placeholder": "60000",
-              "description": "If a configured zone is not found on startup, search again in this interval (in milliseconds) until it is found. 0 disables it."
+              "description": "Wait between searches for missing zones, in milliseconds. Use 10000 to 3600000 (10 seconds to 1 hour), or 0 to disable retries. Defaults to 60000 (1 minute)."
           },
           "isApiEnabled": {
               "type": "boolean",

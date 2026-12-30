@@ -38,7 +38,10 @@ function SonosMultiroomPlatform(log, config, api) {
     // Initializes the configuration
     platform.config.zones = platform.config.zones || [];
     platform.config.discoveryTimeout = platform.config.discoveryTimeout || 5000;
-    platform.config.rediscoveryInterval = platform.config.rediscoveryInterval === 0 ? 0 : (platform.config.rediscoveryInterval || 60000);
+    const interval = platform.config.rediscoveryInterval;
+    if (interval !== 0 && (!Number.isInteger(interval) || interval < 10000 || interval > 3600000)) {
+        platform.config.rediscoveryInterval = 60000;
+    }
     platform.config.isApiEnabled = platform.config.isApiEnabled || false;
     platform.config.apiPort = platform.config.apiPort || 40809;
     platform.config.apiToken = platform.config.apiToken || null;
@@ -61,6 +64,9 @@ function SonosMultiroomPlatform(log, config, api) {
         platform.api.on('shutdown', function () {
             platform.isShuttingDown = true;
             clearTimeout(platform.rediscoveryTimeout);
+            if (platform.discovery) {
+                platform.discovery.destroy();
+            }
             Listener.stopListener().then(function() {}, function() {});
         });
         
@@ -86,21 +92,50 @@ SonosMultiroomPlatform.prototype.discover = function (isInitialDiscovery) {
 
     // Discovers the Sonos devices
     platform.isDiscovering = true;
-    const discovery = DeviceDiscovery({ timeout: platform.config.discoveryTimeout });
-    discovery.on('DeviceAvailable', function (sonos) {
-        if (platform.devices.some(function(d) { return d.sonos.host === sonos.host; }) || newDevices.some(function(d) { return d.sonos.host === sonos.host; })) {
+    let discovery;
+    try {
+        discovery = DeviceDiscovery({ timeout: platform.config.discoveryTimeout });
+    } catch (error) {
+        platform.log('Error while starting discovery: ' + error.message);
+        platform.isDiscovering = false;
+        platform.scheduleRediscovery();
+        return;
+    }
+    platform.discovery = discovery;
+    discovery.on('error', function (error) {
+        if (platform.isShuttingDown || platform.discovery !== discovery) {
             return;
         }
-        platform.log('Device discovered: ' + sonos.host);
+        platform.log('Error during discovery: ' + error.message);
+        platform.discovery = null;
+        discovery.destroy();
+        platform.isDiscovering = false;
+        platform.scheduleRediscovery();
+    });
+    discovery.on('DeviceAvailable', function (sonos) {
+        if (platform.isShuttingDown || platform.discovery !== discovery || newDevices.some(function(d) { return d.sonos.host === sonos.host; })) {
+            return;
+        }
+
+        // A speaker that was still booting may now report a zone group ID
+        const knownDevice = platform.devices.find(function(d) { return d.sonos.host === sonos.host; });
+        if (knownDevice && (knownDevice.isZoneMaster || platform.zones.some(function(z) { return z.name === knownDevice.zoneName; }))) {
+            return;
+        }
+        if (!knownDevice) {
+            platform.log('Device discovered: ' + sonos.host);
+        }
         newDevices.push({
             sonos: sonos
         });
     });
     discovery.once('timeout', function () {
+        if (platform.isShuttingDown || platform.discovery !== discovery) {
+            return;
+        }
+        platform.discovery = null;
         if (isInitialDiscovery) {
             platform.log('Discovery completed, ' + newDevices.length + ' device(s) found.');
-        } else if (newDevices.length) {
-            platform.log('Rediscovery completed, ' + newDevices.length + ' new device(s) found.');
         }
 
         // Gets the device information
@@ -117,7 +152,9 @@ SonosMultiroomPlatform.prototype.discover = function (isInitialDiscovery) {
 
             // Gets the zone group attributes of the zone
             promises.push(device.sonos.zoneGroupTopologyService().GetZoneGroupAttributes().then(function(zoneGroupAttrs) {
-                device.isZoneMaster = zoneGroupAttrs.CurrentZoneGroupID !== '';
+                if (typeof zoneGroupAttrs.CurrentZoneGroupID === 'string') {
+                    device.isZoneMaster = zoneGroupAttrs.CurrentZoneGroupID !== '';
+                }
             }, function() {
                 platform.log('Error while getting zone group attributes of ' + device.sonos.host + '.');
             }));
@@ -132,26 +169,48 @@ SonosMultiroomPlatform.prototype.discover = function (isInitialDiscovery) {
                 device.hardwareVersion = deviceDescription.hardwareVersion;
 
                 // Gets the possible inputs
-                for (let j = 0; j < deviceDescription.serviceList.service.length; j++) {
-                    const service = deviceDescription.serviceList.service[j];
-                    if (service.serviceId.split(':')[3] === 'AudioIn') {
+                const services = deviceDescription.serviceList.service;
+                if (!Array.isArray(services) || !services.length) {
+                    return;
+                }
+                for (let j = 0; j < services.length; j++) {
+                    const input = services[j].serviceId.split(':')[3];
+                    if (!input) {
+                        return;
+                    }
+                    if (input === 'AudioIn') {
                         device.audioIn = true;
                     }
-                    if (service.serviceId.split(':')[3] === 'HTControl') {
+                    if (input === 'HTControl') {
                         device.htControl = true;
                     }
                 }
-            }, function() {
+                device.hasDeviceDescription = true;
+            }).catch(function() {
                 platform.log('Error while getting device description of ' + device.sonos.host + '.');
             }));
         }
 
         // Creates the zone objects
         Promise.all(promises).then(function() {
+            if (platform.isShuttingDown) {
+                return;
+            }
 
             // Adds the new devices to the list of all devices
             for (let i = 0; i < newDevices.length; i++) {
-                platform.devices.push(newDevices[i]);
+                const device = newDevices[i];
+
+                // Retries incomplete devices instead of creating zones with unknown capabilities
+                if (!device.zoneName || device.isZoneMaster === undefined || !device.hasDeviceDescription) {
+                    continue;
+                }
+                const index = platform.devices.findIndex(function(d) { return d.sonos.host === device.sonos.host; });
+                if (index === -1) {
+                    platform.devices.push(device);
+                } else {
+                    platform.devices[index] = device;
+                }
             }
 
             const zoneMasterDevices = platform.devices.filter(function(d) { return d.isZoneMaster; });
@@ -178,7 +237,7 @@ SonosMultiroomPlatform.prototype.discover = function (isInitialDiscovery) {
             }
 
             // Removes the accessories that are not bound to a zone
-            if (isInitialDiscovery) {
+            if (isInitialDiscovery && platform.devices.length) {
                 let unusedAccessories = [];
                 let undiscoveredAccessories = platform.accessories.filter(function(a) { return !platform.zones.some(function(z) { return z.name === a.context.name; }); });
                 for (let i = 0; i < undiscoveredAccessories.length; i++) {
